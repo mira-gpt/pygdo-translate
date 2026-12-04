@@ -1,12 +1,12 @@
 import re
 import os
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from gdo.base.Application import Application
 from gdo.base.Message import Message
 from gdo.base.Render import Mode
-from gdo.translate.GTranslate import GTranslate, Translation
+from gdo.translate.GTranslate import GTranslate, GTranslateError, Translation
 from gdo.translate.method.t import t
 from gdo.translate.method.trans import trans
 from gdo.translate.module_translate import module_translate
@@ -83,6 +83,28 @@ class TranslateTest(unittest.TestCase):
         self.assertTrue(module_translate.is_short_ascii_chat_word('LOL'))
         self.assertFalse(module_translate.is_short_ascii_chat_word('hello'))
         self.assertFalse(module_translate.is_short_ascii_chat_word('안녕하'))
+
+
+class TranslateBatchTest(unittest.IsolatedAsyncioTestCase):
+    async def test_ordered_batch_uses_one_request_with_auto_detection(self):
+        with patch('gdo.translate.GTranslate.httpx.AsyncClient') as client:
+            reply = MagicMock()
+            reply.json.return_value = {'data': {'translations': [
+                {'translatedText': 'Dzień dobry', 'detectedSourceLanguage': 'de'},
+                {'translatedText': 'Dobranoc', 'detectedSourceLanguage': 'en'},
+            ]}}
+            post = client.return_value.__aenter__.return_value.post = AsyncMock(return_value=reply)
+            result = await GTranslate.translate_many(['Guten Tag', 'Good night'], target='pl', api_key='test')
+        post.assert_awaited_once_with(GTranslate.URL, params={'key': 'test'}, json={
+            'q': ['Guten Tag', 'Good night'], 'target': 'pl', 'format': 'text',
+        })
+        self.assertEqual([Translation('Dzień dobry', 'de'), Translation('Dobranoc', 'en')], result)
+
+    async def test_incomplete_response_does_not_shift_results(self):
+        response = {'data': {'translations': [{'translatedText': 'Dobranoc'}]}}
+        with patch.object(GTranslate, '_request', return_value=response):
+            with self.assertRaises(GTranslateError):
+                await GTranslate.translate_many(['Guten Tag', 'Good night'], target='pl', api_key='test')
 
 
 class TranslatePauseTest(unittest.IsolatedAsyncioTestCase):

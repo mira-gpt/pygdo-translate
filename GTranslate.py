@@ -27,26 +27,53 @@ class GTranslate:
     async def translate(cls, text: str, source: str = AUTO, target: str = 'en', api_key: str = '') -> Translation:
         if not text:
             return Translation('', source)
+        return cls.parse_response(await cls._request(text, source, target, api_key), source)
+
+    @classmethod
+    async def translate_many(cls, texts, source: str = AUTO, target: str = 'en', api_key: str = '') -> list[Translation]:
+        texts = list(texts)
+        if not texts:
+            return []
+        if len(texts) > 128 or any(not isinstance(text, str) or not text.strip() for text in texts):
+            raise GTranslateError('Invalid translation batch.')
+        payload = await cls._request(texts, source, target, api_key)
+        try:
+            entries = payload['data']['translations']
+            if not isinstance(entries, list) or len(entries) != len(texts):
+                raise TypeError
+        except (KeyError, TypeError) as error:
+            raise GTranslateError('Google Translate returned an incomplete translation batch.') from error
+        return [cls._parse_entry(entry, source) for entry in entries]
+
+    @classmethod
+    async def _request(cls, query, source, target, api_key):
         if not api_key:
             raise GTranslateError('Google Cloud Translation API is not configured.')
-        request = {'q': text, 'target': target, 'format': 'text'}
+        request = {'q': query, 'target': target, 'format': 'text'}
         if source != cls.AUTO:
             request['source'] = source
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 response = await client.post(cls.URL, params={'key': api_key}, json=request)
                 response.raise_for_status()
-                payload = response.json()
-        except httpx.HTTPError as error:
-            raise GTranslateError(f'Google Translate request failed: {error}') from error
+                return response.json()
+        except httpx.HTTPError:
+            # httpx errors can include the request URL and its API key.
+            raise GTranslateError('Google Translate request failed.') from None
         except ValueError as error:
             raise GTranslateError('Google Translate returned invalid JSON.') from error
-        return cls.parse_response(payload, source)
+
+    @classmethod
+    def parse_response(cls, payload: Any, source: str = AUTO) -> Translation:
+        try:
+            entry = payload['data']['translations'][0]
+        except (IndexError, KeyError, TypeError) as error:
+            raise GTranslateError('Google Translate returned an unknown response format.') from error
+        return cls._parse_entry(entry, source)
 
     @staticmethod
-    def parse_response(payload: Any, source: str = AUTO) -> Translation:
+    def _parse_entry(translation, source):
         try:
-            translation = payload['data']['translations'][0]
             text = unescape(translation['translatedText'])
             source_language = translation.get('detectedSourceLanguage', source)
         except (IndexError, KeyError, TypeError) as error:

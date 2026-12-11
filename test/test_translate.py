@@ -3,6 +3,8 @@ import os
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+
 from gdo.base.Application import Application
 from gdo.base.Message import Message
 from gdo.base.Render import Mode
@@ -86,6 +88,35 @@ class TranslateTest(unittest.TestCase):
 
 
 class TranslateBatchTest(unittest.IsolatedAsyncioTestCase):
+    async def test_translation_error_modes(self):
+        error = GTranslateError('Translation unavailable.')
+        with patch.object(GTranslate, '_request', side_effect=error):
+            for mode, expected in (('keep', 'Hallo'), ('clear', ''), ('print', str(error))):
+                with self.subTest(mode=mode):
+                    result = await GTranslate.translate('Hallo', source='de', on_error=mode)
+                    self.assertEqual(Translation(expected, 'de'), result)
+            for kwargs in ({}, {'on_error': 'raise'}):
+                with self.assertRaises(GTranslateError) as raised:
+                    await GTranslate.translate('Hallo', **kwargs)
+                self.assertIs(error, raised.exception)
+
+    async def test_batch_fallback_keeps_order_and_cardinality(self):
+        with patch.object(GTranslate, '_request', return_value={'data': {'translations': []}}):
+            for mode, expected in (('keep', ['eins', 'zwei']), ('clear', ['', '']),
+                                   ('print', ['Google Translate returned an incomplete translation batch.'] * 2)):
+                with self.subTest(mode=mode):
+                    results = await GTranslate.translate_many(['eins', 'zwei'], source='de', on_error=mode)
+                    self.assertEqual([Translation(text, 'de') for text in expected], results)
+
+    async def test_print_reports_http_status_without_request_details(self):
+        secret = 'test-secret'
+        request = httpx.Request('POST', GTranslate.URL, params={'key': secret})
+        response = httpx.Response(429, request=request)
+        with patch('gdo.translate.GTranslate.httpx.AsyncClient') as client:
+            client.return_value.__aenter__.return_value.post = AsyncMock(return_value=response)
+            result = await GTranslate.translate('Hallo', api_key=secret, on_error='print')
+        self.assertEqual('Google Translate request failed (HTTP 429).', result.text)
+
     async def test_ordered_batch_uses_one_request_with_auto_detection(self):
         with patch('gdo.translate.GTranslate.httpx.AsyncClient') as client:
             reply = MagicMock()

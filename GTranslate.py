@@ -6,6 +6,8 @@ from typing import Any
 
 import httpx
 
+from gdo.base.TranslationPolicy import TranslationErrorMode
+
 
 class GTranslateError(RuntimeError):
     """Google Translate could not provide a usable translation."""
@@ -24,26 +26,36 @@ class GTranslate:
     URL = 'https://translation.googleapis.com/language/translate/v2'
 
     @classmethod
-    async def translate(cls, text: str, source: str = AUTO, target: str = 'en', api_key: str = '') -> Translation:
+    async def translate(cls, text: str, source: str = AUTO, target: str = 'en', api_key: str = '',
+                        *, on_error: TranslationErrorMode | str = TranslationErrorMode.RAISE) -> Translation:
+        on_error = TranslationErrorMode(on_error)
         if not text:
             return Translation('', source)
-        return cls.parse_response(await cls._request(text, source, target, api_key), source)
+        try:
+            return cls.parse_response(await cls._request(text, source, target, api_key), source)
+        except GTranslateError as error:
+            return Translation(on_error.fallback(text, error), source)
 
     @classmethod
-    async def translate_many(cls, texts, source: str = AUTO, target: str = 'en', api_key: str = '') -> list[Translation]:
+    async def translate_many(cls, texts, source: str = AUTO, target: str = 'en', api_key: str = '',
+                             *, on_error: TranslationErrorMode | str = TranslationErrorMode.RAISE) -> list[Translation]:
+        on_error = TranslationErrorMode(on_error)
         texts = list(texts)
         if not texts:
             return []
         if len(texts) > 128 or any(not isinstance(text, str) or not text.strip() for text in texts):
             raise GTranslateError('Invalid translation batch.')
-        payload = await cls._request(texts, source, target, api_key)
         try:
-            entries = payload['data']['translations']
-            if not isinstance(entries, list) or len(entries) != len(texts):
-                raise TypeError
-        except (KeyError, TypeError) as error:
-            raise GTranslateError('Google Translate returned an incomplete translation batch.') from error
-        return [cls._parse_entry(entry, source) for entry in entries]
+            payload = await cls._request(texts, source, target, api_key)
+            try:
+                entries = payload['data']['translations']
+                if not isinstance(entries, list) or len(entries) != len(texts):
+                    raise TypeError
+            except (KeyError, TypeError) as error:
+                raise GTranslateError('Google Translate returned an incomplete translation batch.') from error
+            return [cls._parse_entry(entry, source) for entry in entries]
+        except GTranslateError as error:
+            return [Translation(on_error.fallback(text, error), source) for text in texts]
 
     @classmethod
     async def _request(cls, query, source, target, api_key):
@@ -57,6 +69,8 @@ class GTranslate:
                 response = await client.post(cls.URL, params={'key': api_key}, json=request)
                 response.raise_for_status()
                 return response.json()
+        except httpx.HTTPStatusError as error:
+            raise GTranslateError(f'Google Translate request failed (HTTP {error.response.status_code}).') from None
         except httpx.HTTPError:
             # httpx errors can include the request URL and its API key.
             raise GTranslateError('Google Translate request failed.') from None
@@ -78,6 +92,6 @@ class GTranslate:
             source_language = translation.get('detectedSourceLanguage', source)
         except (IndexError, KeyError, TypeError) as error:
             raise GTranslateError('Google Translate returned an unknown response format.') from error
-        if not text or not isinstance(source_language, str):
+        if not text.strip() or not isinstance(source_language, str):
             raise GTranslateError('Google Translate returned no translation.')
         return Translation(text, source_language)
